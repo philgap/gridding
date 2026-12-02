@@ -88,18 +88,46 @@ function getNC_var(fin, path, DD::Bool)
     raw_data = var_obj.var[:]
 
     if DD
-        # Handle 4-corner boundary pixels
-        if si[1] == 4
-            return reshape(raw_data, 4, prod(si[2:end]))'
-        elseif si[end] == 4
-            return reshape(raw_data, prod(si[1:end-1]), 4)
+        # Handle 4-corner boundary pixels. The corner dimension is not
+        # guaranteed to be last in every NetCDF representation.
+        corner_dim = findfirst(==(4), si)
+        if corner_dim === nothing
+            nrows = prod(si)
+            ncols = 1
+            if length(si) > 1
+                nrows = prod(si[1:end-1])
+                ncols = si[end]
+            end
+            return reshape(raw_data, nrows, ncols)
+        end
+
+        nrows = prod(si) ÷ 4
+        if corner_dim == 1
+            corner_data = reshape(raw_data, 4, nrows)
+            return permutedims(corner_data, (2, 1))
+        elseif corner_dim == length(si)
+            return reshape(raw_data, nrows, 4)
         else
-            return reshape(raw_data, prod(si[1:end-1]), si[end]) # Fallback
+            middle_shape = si[1:corner_dim-1]
+            trailing_shape = si[corner_dim+1:end]
+            corner_data = reshape(raw_data, prod(middle_shape), 4, prod(trailing_shape))
+            return reshape(permutedims(corner_data, (1, 3, 2)), nrows, 4)
         end
     else
         # Handle standard 2D/1D data
         return reshape(raw_data, prod(si))
     end
+end
+
+
+function getNC_var_checked(fin, path, DD::Bool, expected_rows::Int)
+    data = getNC_var(fin, path, DD)
+    if !DD && length(data) != expected_rows
+        throw(DimensionMismatch("$path has $(length(data)) elements; expected $expected_rows footprints"))
+    elseif DD && size(data, 1) != expected_rows
+        throw(DimensionMismatch("$path has $(size(data, 1)) rows; expected $expected_rows footprint rows"))
+    end
+    return data
 end
 
 
@@ -436,15 +464,18 @@ function run_gridding(files_any::Any;
         println("File size: ", fileSize) 
         
         # Loop through all files within this time step
-        p = Progress(length(files))
+        p = Progress(length(files_vector))
 
         for a in files_vector[fileSize.>0]
             try
                 fin = Dataset(a)
                 println("Read, ", a)
                 
-                lat_center = getNC_var(fin, d2["lat"],false)
-                lon_center = getNC_var(fin, d2["lon"],false)
+                lat_center = getNC_var(fin, d2["lat"], false)
+                lon_center = getNC_var(fin, d2["lon"], false)
+                if length(lon_center) != length(lat_center)
+                    throw(DimensionMismatch("longitude has $(length(lon_center)) elements; latitude has $(length(lat_center)) footprints"))
+                end
 
                 # --- convert 0–360 to –180–180 (center coords) if needed ---
                 lon_center = fixlon(lon_center)
@@ -453,8 +484,8 @@ function run_gridding(files_any::Any;
                 if any(bool_found.==4)
     
                     # Read lat/lon bounds (required, maybe can change this to simple gridding in the future with just center):
-                    lat_in_ = getNC_var(fin, d2["lat_bnd"],true)
-                    lon_in_ = getNC_var(fin, d2["lon_bnd"],true)
+                    lat_in_ = getNC_var_checked(fin, d2["lat_bnd"], true, length(lat_center))
+                    lon_in_ = getNC_var_checked(fin, d2["lon_bnd"], true, length(lat_center))
                     
                     #println("Read")
                     dim = size(lat_in_)
@@ -481,20 +512,20 @@ function run_gridding(files_any::Any;
                     # Look for equalities
                     for (key, value) in f_eq
                         #println(key, " ", value)
-                        bool_add += (getNC_var(fin, key,false).==value)
+                        bool_add += (getNC_var_checked(fin, key, false, length(lat_center)).==value)
                         bCounter+=1
                     end
                     # Look for >
                     for (key, value) in f_gt
-                        bool_add += (getNC_var(fin, key,false).>value)
+                        bool_add += (getNC_var_checked(fin, key, false, length(lat_center)).>value)
                         bCounter+=1
                     end
                     # Look for <
                     for (key, value) in f_lt
-                        bool_add += (getNC_var(fin, key,false).<value)
+                        bool_add += (getNC_var_checked(fin, key, false, length(lat_center)).<value)
                         bCounter+=1
                     end
-    
+
                     # If all were true, bool_add woule be bCounter!
                     idx = findall(bool_add.==bCounter)
                     ProgressMeter.next!(p; showvalues = [(:File, a), (:N_pixels, size(idx))])
@@ -507,7 +538,7 @@ function run_gridding(files_any::Any;
                         co = 1
                         for (key, value) in dGrid
                             #println(key,", ",value)
-                            mat_in[:,co]=getNC_var(fin, value,false)
+                            mat_in[:,co]=getNC_var_checked(fin, value, false, length(lat_in_[:,1]))
                             co += 1
                         end
     
@@ -526,8 +557,14 @@ function run_gridding(files_any::Any;
                 end
 
                      
-            catch
-               println("Error in file caught")
+            catch e
+                println("Error in file $a: $e")
+                Base.show_backtrace(stderr, catch_backtrace())
+                println(stderr)
+                try
+                    close(fin)
+                catch
+                end
             end
         end # End of loop through all files
             
@@ -726,6 +763,9 @@ function run_gridding_km(files_any::Any;
  
                 lat_center = getNC_var(fin, d2["lat"], false)
                 lon_center = fixlon(getNC_var(fin, d2["lon"], false))
+                if length(lon_center) != length(lat_center)
+                    throw(DimensionMismatch("longitude has $(length(lon_center)) elements; latitude has $(length(lat_center)) footprints"))
+                end
 
                 # --- convert 0–360 to –180–180 (center coords) if needed ---
                 lon_center = fixlon(lon_center)
@@ -736,8 +776,8 @@ function run_gridding_km(files_any::Any;
                 
                 if any(bool_found.==4)
                     
-                    lat_in_ = getNC_var(fin, d2["lat_bnd"], true)
-                    lon_in_ = fixlon(getNC_var(fin, d2["lon_bnd"], true))
+                    lat_in_ = getNC_var_checked(fin, d2["lat_bnd"], true, length(lat_center))
+                    lon_in_ = fixlon(getNC_var_checked(fin, d2["lon_bnd"], true, length(lat_center)))
 
                     # Transpose if orders are swapped
                     dim = size(lat_in_)
@@ -764,17 +804,17 @@ function run_gridding_km(files_any::Any;
                     # Look for equalities
                     for (key, value) in f_eq
                         #println(key, " ", value)
-                        bool_add += (getNC_var(fin, key,false).==value)
+                        bool_add += (getNC_var_checked(fin, key, false, length(lat_center)).==value)
                         bCounter+=1
                     end
                     # Look for >
                     for (key, value) in f_gt
-                        bool_add += (getNC_var(fin, key,false).>value)
+                        bool_add += (getNC_var_checked(fin, key, false, length(lat_center)).>value)
                         bCounter+=1
                     end
                     # Look for <
                     for (key, value) in f_lt
-                        bool_add += (getNC_var(fin, key,false).<value)
+                        bool_add += (getNC_var_checked(fin, key, false, length(lat_center)).<value)
                         bCounter+=1
                     end
                     # ...
@@ -786,7 +826,7 @@ function run_gridding_km(files_any::Any;
                         # Load data variables
                         mat_in = zeros(Float32, (length(lat_in_[:,1]), nVars))
                         for (co, (key, value)) in enumerate(dGrid)
-                            mat_in[:, co] = getNC_var(fin, value, false)
+                            mat_in[:, co] = getNC_var_checked(fin, value, false, length(lat_in_[:,1]))
                         end
 
                         # Call the KM-scale splatting function
@@ -803,6 +843,8 @@ function run_gridding_km(files_any::Any;
                 next!(p)
             catch e
                 println("Error in file $a: $e")
+                Base.show_backtrace(stderr, catch_backtrace())
+                println(stderr)
             end
         end # loop over files in this time step
         
