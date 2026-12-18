@@ -145,6 +145,8 @@ function getNC_var(fin, path, DD::Bool)
     raw_data = var_obj.var[:]
 
     if DD
+        # Handle 4-corner boundary pixels. The corner dimension is not
+        # guaranteed to be last in every NetCDF representation.
         corner_dim = findfirst(==(4), si)
         if corner_dim === nothing
             nrows = prod(si)
@@ -174,6 +176,17 @@ function getNC_var(fin, path, DD::Bool)
     end
 end
 
+
+
+function getNC_var_checked(fin, path, DD::Bool, expected_rows::Int)
+    data = getNC_var(fin, path, DD)
+    if !DD && length(data) != expected_rows
+        throw(DimensionMismatch("$path has $(length(data)) elements; expected $expected_rows footprints"))
+    elseif DD && size(data, 1) != expected_rows
+        throw(DimensionMismatch("$path has $(size(data, 1)) rows; expected $expected_rows footprint rows"))
+    end
+    return data
+end
 
 
 function getNC_attrib(fin, path, attri)
@@ -356,8 +369,9 @@ function main()
 
     # Get file naming pattern (needs YYYY MM and DD in there)
     fPattern = jsonDict["filePattern"]
-    # Get main folder for files:
+    # Get main folder(s) for files (string or list of strings in JSON):
     folder   = jsonDict["folder"]
+    folders  = folder isa String ? [folder] : folder
 
     NCDict= Dict{String, NCDatasets.CFVariable}()
     println("Creating NC datasets in output:")
@@ -409,9 +423,12 @@ function main()
             #println("$(@sprintf("%04i-%02i-%02i", Dates.year(di),Dates.month(di),Dates.day(di)))")
 
             filePattern = reduce(replace,["YYYY" => lpad(Dates.year(di),4,"0"), "MM" => lpad(Dates.month(di),2,"0"),  "DD" => lpad(Dates.day(di),2,"0")], init=fPattern)
-            #println(filePattern, " ", folder)
-            files = [files;glob(filePattern, folder)]
+            #println(filePattern, " ", folders)
+            for fo in folders
+                files = [files;glob(filePattern, fo)]
+            end
         end
+        unique!(files)
         fileSize = Int[];
         for f in files
             fileSize = [fileSize;stat(f).size]
